@@ -1,0 +1,224 @@
+name: Build, Sign & Publish NuGet
+
+# Builds EZSmartCardClient, Authenticode-signs EZSmartCardClient.dll, packs it, NuGet-author-signs
+# the .nupkg with the Keytos code-signing certificate in Azure Key Vault (via the
+# markeytos/AzureSignTool fork, which supports .nupkg signing), and publishes it
+# to NuGet.org.
+#
+# Triggers:
+#   - release (published): the normal path. Only repository admins may release;
+#     the package version is the release tag without a leading "v" (v1.0.15 -> 1.0.15).
+#     The signed .nupkg is also attached to the GitHub release.
+#   - workflow_dispatch: manual run using the <Version> in EZSmartCardClient.csproj.
+#     Defaults to a dry run (build + sign + verify, no push).
+#
+# Required repository (or organization) secrets:
+#   CODE_SIGNING_AZURE_CREDENTIALS - Service principal JSON for azure/login (same format as
+#                                    SSHMan's EZCMS_CLIENT_DEPLOYER) with access to get the
+#                                    certificate and sign with its key in the signing Key Vault.
+#   NUGET_USER                     - NuGet.org username for NuGet/login (trusted publishing / OIDC).
+#
+# The signing certificate must be registered on the NuGet.org account that owns the
+# EZSmartCardClient package (Account settings -> Certificates), or NuGet.org rejects the push.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build & sign but do NOT push to NuGet.org"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-nuget
+  cancel-in-progress: false
+
+env:
+  # Release of https://github.com/markeytos/AzureSignTool whose assets contain
+  # AzureSignTool.<version>.nupkg (built and signed by that repo's release workflow).
+  # The package's signature is checked against the signing certificate before install.
+  AZURE_SIGN_TOOL_REPO: markeytos/AzureSignTool
+  AZURE_SIGN_TOOL_VERSION: 7.1.0-keytos.1
+
+jobs:
+  authorize:
+    name: Check releaser is a repository admin
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require admin permission
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          permission=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$ACTOR/permission" --jq .permission)
+          echo "$ACTOR has '$permission' permission on $GITHUB_REPOSITORY"
+          if [ "$permission" != "admin" ]; then
+            echo "::error::Only repository admins can publish EZSmartCardClient to NuGet.org."
+            exit 1
+          fi
+
+  publish:
+    needs: authorize
+    runs-on: windows-latest
+    permissions:
+      contents: write # attach the signed package to the GitHub release
+      id-token: write # NuGet/login trusted publishing
+
+    defaults:
+      run:
+        shell: pwsh
+
+    env:
+      PROJECT: EZSmartCardClient/EZSmartCardClient.csproj
+      CONFIGURATION: Release
+      PACKAGE_DIR: ${{ github.workspace }}/nupkg
+      SIGNING_AKV: https://codesigningkeytos.vault.azure.net/
+      SIGNING_CERT_NAME: globalsign
+      TIMESTAMPER: http://timestamp.digicert.com
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Determine package version
+        id: version
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          [xml]$csproj = Get-Content $env:PROJECT
+          $projectVersion = @($csproj.Project.PropertyGroup.Version | Where-Object { $_ })[0]
+          if ('${{ github.event_name }}' -eq 'release') {
+            $version = $env:TAG -replace '^v', ''
+            if ($version -ne $projectVersion) {
+              Write-Host "::warning::Release tag version $version differs from <Version>$projectVersion</Version> in EZSmartCardClient.csproj; publishing $version."
+            }
+          } else {
+            $version = $projectVersion
+          }
+          if ($version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "'$version' is not a valid package version. Tag releases as v<major>.<minor>.<patch>, e.g. v1.0.15."
+          }
+          Write-Host "Package version: $version"
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: Restore
+        run: dotnet restore $env:PROJECT
+
+      - name: Build
+        run: dotnet build $env:PROJECT -c $env:CONFIGURATION --no-restore -p:Version=${{ steps.version.outputs.version }} -p:GeneratePackageOnBuild=false
+
+      - name: Authenticate with Azure
+        uses: azure/login@v2
+        with:
+          creds: ${{ secrets.CODE_SIGNING_AZURE_CREDENTIALS }}
+
+      - name: Install AzureSignTool (markeytos fork)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $toolDir = Join-Path $env:RUNNER_TEMP 'azuresigntool'
+          gh release download "v$env:AZURE_SIGN_TOOL_VERSION" --repo $env:AZURE_SIGN_TOOL_REPO --pattern "AzureSignTool.$env:AZURE_SIGN_TOOL_VERSION.nupkg" --dir $toolDir
+          if ($LASTEXITCODE -ne 0) { throw "Could not download AzureSignTool $env:AZURE_SIGN_TOOL_VERSION from $env:AZURE_SIGN_TOOL_REPO releases." }
+
+          # Only install the tool if it was signed with our code-signing certificate:
+          # pin the verification to the SHA-256 fingerprint of the current certificate in Key Vault.
+          $vaultName = ([uri]$env:SIGNING_AKV).Host.Split('.')[0]
+          $cer = az keyvault certificate show --vault-name $vaultName --name $env:SIGNING_CERT_NAME --query cer -o tsv
+          if ($LASTEXITCODE -ne 0 -or -not $cer) { throw "Could not read certificate $env:SIGNING_CERT_NAME from $vaultName." }
+          $fingerprint = [Convert]::ToHexString([System.Security.Cryptography.SHA256]::HashData([Convert]::FromBase64String($cer)))
+          Write-Host "Expected signer SHA-256 fingerprint: $fingerprint"
+          $toolPackage = Join-Path $toolDir "AzureSignTool.$env:AZURE_SIGN_TOOL_VERSION.nupkg"
+          dotnet nuget verify --all $toolPackage --certificate-fingerprint $fingerprint
+          if ($LASTEXITCODE -ne 0) {
+            throw "AzureSignTool $env:AZURE_SIGN_TOOL_VERSION is not signed with the current $env:SIGNING_CERT_NAME certificate. If the certificate was renewed, publish a new $env:AZURE_SIGN_TOOL_REPO release and update AZURE_SIGN_TOOL_VERSION."
+          }
+
+          # --source, not --add-source: with other feeds enabled, the fastest feed holding this version
+          # wins, so a package other than the verified one could be installed.
+          dotnet tool install --global AzureSignTool --version $env:AZURE_SIGN_TOOL_VERSION --source $toolDir
+          if ($LASTEXITCODE -ne 0) { throw 'AzureSignTool install failed.' }
+
+      - name: Sign EZSmartCardClient.dll
+        run: |
+          $token = az account get-access-token --resource https://vault.azure.net --query accessToken -o tsv
+          Write-Host "::add-mask::$token"
+          $dll = Get-ChildItem "EZSmartCardClient/bin/$env:CONFIGURATION" -Recurse -Filter EZSmartCardClient.dll
+          if (-not $dll) { throw 'EZSmartCardClient.dll not found in build output.' }
+          azuresigntool sign -kvu $env:SIGNING_AKV -kvc $env:SIGNING_CERT_NAME -kva $token `
+            -fd sha256 -tr $env:TIMESTAMPER -td sha256 -d "EZSmartCardClient" $dll.FullName
+          if ($LASTEXITCODE -ne 0) { throw "Signing EZSmartCardClient.dll failed ($LASTEXITCODE)." }
+
+      - name: Pack
+        run: dotnet pack $env:PROJECT -c $env:CONFIGURATION --no-build -p:Version=${{ steps.version.outputs.version }} --output $env:PACKAGE_DIR
+
+      - name: Sign package
+        id: package
+        run: |
+          $package = Join-Path $env:PACKAGE_DIR "EZSmartCardClient.${{ steps.version.outputs.version }}.nupkg"
+          if (-not (Test-Path $package)) { throw "Expected package $package not found." }
+          $token = az account get-access-token --resource https://vault.azure.net --query accessToken -o tsv
+          Write-Host "::add-mask::$token"
+          azuresigntool sign -kvu $env:SIGNING_AKV -kvc $env:SIGNING_CERT_NAME -kva $token `
+            -fd sha256 -tr $env:TIMESTAMPER -td sha256 $package
+          if ($LASTEXITCODE -ne 0) { throw "Signing $package failed ($LASTEXITCODE)." }
+          "path=$package" >> $env:GITHUB_OUTPUT
+
+      - name: Verify signatures
+        env:
+          PACKAGE: ${{ steps.package.outputs.path }}
+        run: |
+          dotnet nuget verify --all $env:PACKAGE
+          if ($LASTEXITCODE -ne 0) { throw 'NuGet package signature verification failed.' }
+
+          $extractDir = Join-Path $env:RUNNER_TEMP 'nupkg-contents'
+          # Expand-Archive only accepts .zip file names, so extract the .nupkg directly.
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::ExtractToDirectory($env:PACKAGE, $extractDir, $true)
+          foreach ($dll in Get-ChildItem $extractDir -Recurse -Filter *.dll) {
+            $signature = Get-AuthenticodeSignature $dll.FullName
+            Write-Host "$($dll.Name): $($signature.Status) ($($signature.SignerCertificate.Subject))"
+            if ($signature.Status -ne 'Valid') { throw "$($dll.Name) is not Authenticode-signed." }
+          }
+
+      - name: NuGet login (OIDC → temp API key)
+        if: env.DRY_RUN != 'true'
+        uses: NuGet/login@v1
+        id: login
+        with:
+          user: ${{ secrets.NUGET_USER }}
+
+      - name: Publish to NuGet.org
+        if: env.DRY_RUN != 'true'
+        env:
+          NUGET_API_KEY: ${{ steps.login.outputs.NUGET_API_KEY }}
+          PACKAGE: ${{ steps.package.outputs.path }}
+        run: |
+          dotnet nuget push $env:PACKAGE --api-key $env:NUGET_API_KEY --source https://api.nuget.org/v3/index.json --skip-duplicate
+          if ($LASTEXITCODE -ne 0) { throw 'NuGet push failed.' }
+
+      - name: Attach package to GitHub release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+          PACKAGE: ${{ steps.package.outputs.path }}
+        run: |
+          gh release upload $env:TAG $env:PACKAGE --clobber --repo $env:GITHUB_REPOSITORY
+          if ($LASTEXITCODE -ne 0) { throw 'Uploading the package to the release failed.' }
+
+      - name: Upload package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nupkg
+          path: ${{ env.PACKAGE_DIR }}/*.nupkg
