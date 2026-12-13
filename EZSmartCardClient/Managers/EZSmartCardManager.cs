@@ -20,7 +20,8 @@ public interface IEZSmartCardManager
     /// <summary>
     /// Add or update the users in the EZSmartCard HR Database
     /// </summary>
-    /// <param name="users"> List of <see cref="HRUser"/> Users you want to add or edit </param>
+    /// <param name="users"> List of <see cref="HRUser"/> Users you want to add or edit. Each
+    /// user's DOB is rewritten as yyyy-MM-dd before sending (see <see cref="HRUser.NormalizeDOB"/>). </param>
     /// <returns> <see cref="HRAddResponseModel"/> containing the lists of added, updated, and invalid users </returns>
     /// <exception cref="HttpRequestException">Error contacting server</exception>
     Task<HRAddResponseModel> AddUsersAsync(List<HRUser> users);
@@ -162,6 +163,10 @@ public class EZSmartCardManager : IEZSmartCardManager
         if (users == null || users.Any() == false)
         {
             throw new ArgumentNullException(nameof(users));
+        }
+        foreach (HRUser user in users)
+        {
+            user.NormalizeDOB();
         }
         await GetTokenAsync();
         APIResultModel result = await _httpClient.CallGenericAsync(

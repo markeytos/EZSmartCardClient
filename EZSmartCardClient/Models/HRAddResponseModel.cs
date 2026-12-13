@@ -17,4 +17,11 @@ public class HRAddResponseModel
 
     [JsonPropertyName("Invalid")]
     public List<HRUser> Invalid { get; set; } = new();
+
+    /// <summary>
+    /// Emails of users whose DOB was not a yyyy-MM-dd date. The rest of each user was still
+    /// added or updated; the DOB was not.
+    /// </summary>
+    [JsonPropertyName("InvalidDOBEmails")]
+    public List<string> InvalidDOBEmails { get; set; } = new();
 }

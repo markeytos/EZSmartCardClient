@@ -6,7 +6,7 @@
     <Nullable>enable</Nullable>
     <GeneratePackageOnBuild>True</GeneratePackageOnBuild>
     <Title>EZSmartCardClient</Title>
-    <Version>1.0.3</Version>
+    <Version>1.0.4</Version>
     <Authors>Keytos Security</Authors>
     <Copyright>Keytos Security</Copyright>
     <Description>EZSmartCard client is a package that allows you to automate some management API calls for your EZSmartCard Passwordless CMS</Description>
@@ -15,7 +15,7 @@
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <RepositoryUrl>https://github.com/markeytos/EZSmartCardClient</RepositoryUrl>
     <PackageTags>passwordless;smartcard Onboarding;FIDO;EZSmartCard;Keytos</PackageTags>
-    <PackageReleaseNotes>Updated to NET 10</PackageReleaseNotes>
+    <PackageReleaseNotes>Sends HR users' DOB as yyyy-MM-dd and reports users whose DOB the server rejected in HRAddResponseModel.InvalidDOBEmails</PackageReleaseNotes>
     <PackageLicenseFile>LICENSE</PackageLicenseFile>
     <PackageRequireLicenseAcceptance>True</PackageRequireLicenseAcceptance>
   </PropertyGroup>
